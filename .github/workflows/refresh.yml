@@ -1,0 +1,49 @@
+# Rebuilds this site from free public data and publishes the built site as the release asset "current/site.zip".
+# The deploy to Cloudflare Pages runs from markbabyname123/civic-sites (daily-data-sites-deploy.yml), which holds
+# the Cloudflare token, so this repo needs no secrets. Runs on GitHub and Cloudflare only. If a source is down,
+# the build fails and the site keeps its last published data.
+name: Refresh data and publish
+on:
+  schedule:
+    - cron: "35 10 20 * *"
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths-ignore: ["README.md"]
+permissions:
+  contents: write
+  actions: write
+concurrency: { group: refresh, cancel-in-progress: false }
+env:
+  SITE_NAME: "Baby Name Trends"
+  SITE_URL: "https://baby-name-trends.pages.dev"
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Build site from live data
+        run: |
+          for mt in 1000 1500 2500 4000 8000; do
+            MIN_TOTAL=$mt python build.py
+            n=$(find dist -type f | wc -l); echo "MIN_TOTAL=$mt -> $n files"; [ "$n" -le 19900 ] && break
+          done
+      - name: Check the build (real pages, under the 20,000-file Pages limit)
+        run: |
+          n=$(find dist -type f | wc -l); echo "files: $n"
+          test -s dist/index.html
+          [ "$n" -ge 1000 ] && [ "$n" -le 19900 ]
+      - name: Publish snapshot
+        run: |
+          (cd dist && zip -qr ../site.zip .)
+          gh release view current >/dev/null 2>&1 || gh release create current --title "Current built site" --notes "Built site, refreshed automatically. Deployed by civic-sites/daily-data-sites-deploy.yml."
+          gh release upload current site.zip --clobber
+          date -u +%FT%TZ > built-at.txt && gh release upload current built-at.txt --clobber
+      - name: Keepalive (stop GitHub disabling this schedule after 60 idle days)
+        if: always()
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/refresh.yml/enable" || true
