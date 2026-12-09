@@ -1,3 +1,4 @@
+import json
 #!/usr/bin/env python3
 """Baby name site generator. Source: U.S. Social Security Administration (public domain).
 Usage: python build.py   (downloads names.zip if missing, writes ./dist)"""
@@ -15,11 +16,24 @@ SSA_URL = "https://www.ssa.gov/oact/babynames/names.zip"
 OUT = Path("dist")
 SEX = {"F": "girls", "M": "boys"}
 
+MIRROR_RAW = "https://media.githubusercontent.com/media/dcadata/name-finder/webapp/data/names/yob{y}.txt"
+
 def load():
     if not DATA.exists():
         print("Downloading", SSA_URL)
-        req = urllib.request.Request(SSA_URL, headers={"User-Agent": "Mozilla/5.0 name-site-builder"})
-        DATA.write_bytes(urllib.request.urlopen(req, timeout=120).read())
+        try:
+            req = urllib.request.Request(SSA_URL, headers={"User-Agent": "Mozilla/5.0 name-site-builder"})
+            DATA.write_bytes(urllib.request.urlopen(req, timeout=120).read())
+        except Exception as e:
+            # ssa.gov's CDN refuses scripted requests from cloud IPs (HTTP 403). Fall back to a public GitHub copy of the
+            # same SSA yobYYYY.txt files (dcadata/name-finder, data/names). SSA only adds a new year each May.
+            print("SSA download failed:", e, "- using GitHub mirror of the SSA files")
+            import datetime
+            with zipfile.ZipFile(DATA, "w", zipfile.ZIP_DEFLATED) as zout:
+                for y in range(1880, datetime.date.today().year + 1):
+                    try: body = urllib.request.urlopen(MIRROR_RAW.format(y=y), timeout=60).read()
+                    except Exception: continue
+                    zout.writestr(f"yob{y}.txt", body)
     counts = defaultdict(dict)  # (name, sex) -> {year: births}
     with zipfile.ZipFile(DATA) as z:
         for fn in z.namelist():
