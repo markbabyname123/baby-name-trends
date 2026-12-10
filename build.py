@@ -12,30 +12,53 @@ SITE_URL = os.getenv("SITE_URL", "https://example.com").rstrip("/")
 MIN_TOTAL = int(os.getenv("MIN_TOTAL", "1000"))   # min births since 1880 to get a page
 ADSENSE = os.getenv("ADSENSE_CLIENT", "")          # e.g. ca-pub-1234567890
 DATA = Path(os.getenv("NAMES_ZIP", "names.zip"))
+BUNDLED = Path(os.getenv("BUNDLED_NAMES_ZIP", "data/names.zip"))  # official SSA names.zip committed to this repo
 SSA_URL = "https://www.ssa.gov/oact/babynames/names.zip"
 OUT = Path("dist")
 SEX = {"F": "girls", "M": "boys"}
 
-MIRROR_RAW = "https://media.githubusercontent.com/media/dcadata/name-finder/webapp/data/names/yob{y}.txt"
+def latest_year(path):
+    """Return the newest yobYYYY year inside a valid zip, or None."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            ys = [int(m.group(1)) for n in z.namelist()
+                  if (m := re.match(r"yob(\d{4})\.txt$", os.path.basename(n)))]
+        return max(ys) if ys else None
+    except Exception:
+        return None
+
+def load_data_file():
+    """Pick the dataset: try SSA live first; if SSA blocks scripted requests (HTTP 403) or fails,
+    use the committed official SSA copy in data/names.zip. Whichever covers the newest year wins,
+    so a future SSA release is used automatically and the site never drops back to older data."""
+    candidates = []  # (latest_year, priority, path)
+    live = Path("names.live.zip")
+    print("Downloading", SSA_URL)
+    try:
+        req = urllib.request.Request(SSA_URL, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Accept": "application/zip,application/octet-stream,*/*"})
+        live.write_bytes(urllib.request.urlopen(req, timeout=120).read())
+        y = latest_year(live)
+        if y is None:
+            raise ValueError("response was not a valid SSA names zip")
+        candidates.append((y, 1, live))
+        print(f"SSA download ok, data through {y}")
+    except Exception as e:
+        print("SSA download failed:", e)
+    if os.getenv("NAMES_ZIP") and DATA.exists() and (y := latest_year(DATA)):
+        candidates.append((y, 2, DATA))  # explicit override via NAMES_ZIP env
+    if BUNDLED.exists() and (y := latest_year(BUNDLED)):
+        candidates.append((y, 0, BUNDLED))
+    if not candidates:
+        sys.exit("No usable SSA names dataset (live download failed and data/names.zip missing)")
+    y, _, chosen = max(candidates, key=lambda c: (c[0], c[1]))
+    print(f"Using {chosen} (data through {y})")
+    return chosen
 
 def load():
-    if not DATA.exists():
-        print("Downloading", SSA_URL)
-        try:
-            req = urllib.request.Request(SSA_URL, headers={"User-Agent": "Mozilla/5.0 name-site-builder"})
-            DATA.write_bytes(urllib.request.urlopen(req, timeout=120).read())
-        except Exception as e:
-            # ssa.gov's CDN refuses scripted requests from cloud IPs (HTTP 403). Fall back to a public GitHub copy of the
-            # same SSA yobYYYY.txt files (dcadata/name-finder, data/names). SSA only adds a new year each May.
-            print("SSA download failed:", e, "- using GitHub mirror of the SSA files")
-            import datetime
-            with zipfile.ZipFile(DATA, "w", zipfile.ZIP_DEFLATED) as zout:
-                for y in range(1880, datetime.date.today().year + 1):
-                    try: body = urllib.request.urlopen(MIRROR_RAW.format(y=y), timeout=60).read()
-                    except Exception: continue
-                    zout.writestr(f"yob{y}.txt", body)
     counts = defaultdict(dict)  # (name, sex) -> {year: births}
-    with zipfile.ZipFile(DATA) as z:
+    with zipfile.ZipFile(load_data_file()) as z:
         for fn in z.namelist():
             m = re.match(r"yob(\d{4})\.txt$", os.path.basename(fn))
             if not m:
